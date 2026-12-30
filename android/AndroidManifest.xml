@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.recorder"
+    android:versionCode="1"
+    android:versionName="1.0.0">
+
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <application
+        android:label="录音机"
+        android:icon="@mipmap/ic_launcher"
+        android:debuggable="true"
+        android:extractNativeLibs="true">
+
+        <activity
+            android:name="com.example.recorder.RecorderActivity"
+            android:label="录音机"
+            android:configChanges="orientation|keyboardHidden|uiMode"
+            android:exported="true"
+            android:theme="@android:style/Theme">
+            <meta-data android:name="android.app.lib_name" android:value="recorder" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <receiver
+            android:name="org.golang.app.FyneNotificationReceiver"
+            android:exported="false" />
+
+        <service
+            android:name="com.example.recorder.RecorderService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+    </application>
+</manifest>
