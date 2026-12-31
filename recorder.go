@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -13,12 +14,11 @@ import (
 )
 
 const (
-	defaultSampleRate = 44100
-	defaultBitrate    = 128
+	defaultSampleRate = 16000
+	defaultBitrate    = 64
 	captureChannels   = 1    // AudioRecord captures mono
 	encodeChannels    = 1    // MP3 is encoded as mono
-	frameSamples      = 1152 // MPEG-1 Layer III samples per frame (per channel)
-	audioReadSize     = 8192 // bytes per AudioRecord read
+	minAudioReadSize  = 8192 // minimum bytes per AudioRecord read
 )
 
 var allowedBitrates = []int{64, 96, 112, 128, 160, 192}
@@ -62,6 +62,17 @@ func samplesPerFrame(rate int) int {
 	return 576
 }
 
+// audioReadSizeFor targets about 250 ms of mono PCM16 audio per read, with a
+// floor of 8 KiB. Larger reads mean fewer JNI calls and fewer wakeups while
+// keeping stop latency bounded.
+func audioReadSizeFor(rate int) int {
+	size := rate * captureChannels * 2 / 4
+	if size < minAudioReadSize {
+		size = minAudioReadSize
+	}
+	return size
+}
+
 // timestampName formats the segment start time as YYYYMMDD_HHMMSS_mmm.
 func timestampName(t time.Time) string {
 	return t.Format("20060102_150405") + fmt.Sprintf("_%03d", t.Nanosecond()/1e6)
@@ -92,11 +103,13 @@ type segmentRecorder struct {
 	sampleRate     int
 	bitrate        int
 	frameSamples   int
+	voiceEnhance   bool
 	onSegment      func(string)
 	onCompleted    func(string)
 
 	enc          *shine.Encoder
 	file         *os.File
+	writer       *bufio.Writer
 	path         string
 	startTime    time.Time
 	pending      []int16
@@ -191,6 +204,7 @@ func (r *segmentRecorder) openNext() error {
 		return err
 	}
 	r.file = f
+	r.writer = bufio.NewWriterSize(f, 32*1024)
 	r.path = path
 	r.startTime = now
 	r.enc = enc
@@ -234,15 +248,28 @@ func (r *segmentRecorder) Write(pcm []byte) error {
 	return nil
 }
 
+func (r *segmentRecorder) write(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	if r.writer != nil {
+		_, err := r.writer.Write(data)
+		return err
+	}
+	if r.file != nil {
+		_, err := r.file.Write(data)
+		return err
+	}
+	return nil
+}
+
 func (r *segmentRecorder) encodeFrame(frame []int16) error {
 	data, err := r.enc.Encode(frame)
 	if err != nil {
 		return err
 	}
-	if len(data) > 0 && r.file != nil {
-		if _, err := r.file.Write(data); err != nil {
-			return err
-		}
+	if err := r.write(data); err != nil {
+		return err
 	}
 	r.fileSamples += int64(r.frameSamples)
 	r.fileCaptured += int64(r.frameSamples)
@@ -259,15 +286,19 @@ func (r *segmentRecorder) rotate() error {
 		if err != nil {
 			return err
 		}
-		if len(data) > 0 {
-			if _, err := r.file.Write(data); err != nil {
-				return err
-			}
+		if err := r.write(data); err != nil {
+			return err
 		}
 	}
 	if r.enc != nil {
 		r.enc.Close()
 		r.enc = nil
+	}
+	if r.writer != nil {
+		if err := r.writer.Flush(); err != nil {
+			return err
+		}
+		r.writer = nil
 	}
 	if r.file != nil {
 		if err := r.file.Close(); err != nil {
@@ -340,10 +371,8 @@ func (r *segmentRecorder) Close() error {
 			data, err := r.enc.Encode(r.pending[:frameSize])
 			if err != nil {
 				firstErr = err
-			} else if len(data) > 0 {
-				if _, err := r.file.Write(data); err != nil && firstErr == nil {
-					firstErr = err
-				}
+			} else if err := r.write(data); err != nil && firstErr == nil {
+				firstErr = err
 			}
 			r.fileSamples += int64(r.frameSamples)
 			r.fileCaptured += int64(leftover)
@@ -356,16 +385,20 @@ func (r *segmentRecorder) Close() error {
 				if firstErr == nil {
 					firstErr = err
 				}
-			} else if len(data) > 0 {
-				if _, err := r.file.Write(data); err != nil && firstErr == nil {
-					firstErr = err
-				}
+			} else if err := r.write(data); err != nil && firstErr == nil {
+				firstErr = err
 			}
 		}
 	}
 	if r.enc != nil {
 		r.enc.Close()
 		r.enc = nil
+	}
+	if r.writer != nil {
+		if err := r.writer.Flush(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		r.writer = nil
 	}
 	if r.file != nil {
 		if err := r.file.Close(); err != nil && firstErr == nil {
@@ -392,7 +425,7 @@ func (r *segmentRecorder) currentPath() string {
 
 // recordSession starts the foreground service, records until stopRequested is
 // set, then flushes the current segment and stops the service.
-func recordSession(minutes int, sampleRate int, bitrate int, onSegment, onCompleted func(string), onProgress func(time.Duration, string), onDir func(string)) error {
+func recordSession(minutes int, sampleRate int, bitrate int, voiceEnhance bool, onSegment, onCompleted func(string), onProgress func(time.Duration, string), onDir func(string)) error {
 	if err := platformStartService(minutes); err != nil {
 		return err
 	}
@@ -409,6 +442,7 @@ func recordSession(minutes int, sampleRate int, bitrate int, onSegment, onComple
 	if err != nil {
 		return err
 	}
+	rec.voiceEnhance = voiceEnhance
 
 	recErr := platformRecordLoop(rec, onProgress)
 	closeErr := rec.Close()

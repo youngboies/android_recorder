@@ -36,6 +36,22 @@ func platformRequestNotificationPermission() {
 	})
 }
 
+func platformOpenAppSettings() {
+	_ = driver.RunNative(func(v any) error {
+		ac := v.(*driver.AndroidContext)
+		jniOpenAppSettings(ac.Env, ac.Ctx)
+		return nil
+	})
+}
+
+func platformOpenDirectory(path string) {
+	_ = driver.RunNative(func(v any) error {
+		ac := v.(*driver.AndroidContext)
+		jniOpenDirectory(ac.Env, ac.Ctx, path)
+		return nil
+	})
+}
+
 func platformMusicDir() (string, error) {
 	var (
 		dir string

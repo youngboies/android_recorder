@@ -18,18 +18,22 @@ var (
 	minutesEntry     *widget.Entry
 	sampleRateSelect *widget.Select
 	bitrateSelect    *widget.Select
+	themeSelect      *widget.Select
+	enhanceCheck     *widget.Check
 	settingsError    *widget.Label
 	estimateLabel    *widget.Label
 	namePreview      *widget.Label
 	dirLabel         *widget.Label
 	filesLabel       *widget.Label
+	permissionLabel  *widget.Label
 
-	drawerOverlay   *fyne.Container
-	drawerProgress  float32
-	drawerOpen      bool
-	drawerAnim      *fyne.Animation
-	mainWindow      fyne.Window
-	settingsEnabled = true
+	drawerOverlay    *fyne.Container
+	drawerBackground *tappableRect
+	drawerProgress   float32
+	drawerOpen       bool
+	drawerAnim       *fyne.Animation
+	mainWindow       fyne.Window
+	settingsEnabled  = true
 )
 
 func containsInt(values []int, target int) bool {
@@ -63,20 +67,34 @@ func parseBitrate(s string, rate int) (int, error) {
 	return 0, fmt.Errorf("采样率 %d Hz 不支持 %d kbps 码率", rate, v)
 }
 
-func validateSettings() (minutes, rate, bitrate int, err error) {
+func validateSettings() (minutes, rate, bitrate int, enhance bool, err error) {
 	minutes, err = parseMinutes(minutesEntry.Text)
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, false, err
 	}
 	rate, err = parseSampleRate(sampleRateSelect.Selected)
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, false, err
 	}
 	bitrate, err = parseBitrate(bitrateSelect.Selected, rate)
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, false, err
 	}
-	return minutes, rate, bitrate, nil
+	if enhanceCheck != nil {
+		enhance = enhanceCheck.Checked
+	}
+	return minutes, rate, bitrate, enhance, nil
+}
+
+func updatePermissionLabel() {
+	if permissionLabel == nil {
+		return
+	}
+	if platformHasRecordPermission() {
+		permissionLabel.SetText("录音权限: 已允许")
+	} else {
+		permissionLabel.SetText("录音权限: 未允许（如无弹窗，请点下方按钮到系统设置开启）")
+	}
 }
 
 func estimateSegmentMB(bitrate, minutes int) float64 {
@@ -85,7 +103,7 @@ func estimateSegmentMB(bitrate, minutes int) float64 {
 }
 
 func saveSettings() bool {
-	minutes, rate, bitrate, err := validateSettings()
+	minutes, rate, bitrate, enhance, err := validateSettings()
 	if err != nil {
 		settingsError.SetText(err.Error())
 		return false
@@ -95,11 +113,12 @@ func saveSettings() bool {
 	prefs.SetInt(prefSegmentMinutes, minutes)
 	prefs.SetInt(prefSampleRate, rate)
 	prefs.SetInt(prefBitrate, bitrate)
+	prefs.SetBool(prefVoiceEnhance, enhance)
 	return true
 }
 
 func onSettingsChanged() {
-	minutes, rate, bitrate, err := validateSettings()
+	minutes, rate, bitrate, enhance, err := validateSettings()
 	if err != nil {
 		settingsError.SetText(err.Error())
 		return
@@ -112,6 +131,7 @@ func onSettingsChanged() {
 	prefs.SetInt(prefSegmentMinutes, minutes)
 	prefs.SetInt(prefSampleRate, rate)
 	prefs.SetInt(prefBitrate, bitrate)
+	prefs.SetBool(prefVoiceEnhance, enhance)
 }
 
 func onSampleRateChanged() {
@@ -129,6 +149,23 @@ func onSampleRateChanged() {
 	bitrateSelect.SetSelected(strconv.Itoa(current))
 	bitrateSelect.Refresh()
 	onSettingsChanged()
+}
+
+func applyVoicePreset() {
+	sampleRateSelect.SetSelected(strconv.Itoa(defaultSampleRate))
+	bitrateSelect.SetSelected(strconv.Itoa(defaultBitrate))
+	bitrateSelect.Refresh()
+	onSettingsChanged()
+}
+
+func onThemeChanged() {
+	if themeSelect == nil {
+		return
+	}
+	name := themeNameFromLabel(themeSelect.Selected)
+	prefs := fyne.CurrentApp().Preferences()
+	prefs.SetString(prefTheme, name)
+	applyTheme(name)
 }
 
 func buildSettingsContent() fyne.CanvasObject {
@@ -157,6 +194,12 @@ func buildSettingsContent() fyne.CanvasObject {
 	bitrateSelect = widget.NewSelect(bitrateOptions(rate), nil)
 	bitrateSelect.SetSelected(strconv.Itoa(bitrate))
 
+	themeSelect = widget.NewSelect([]string{themeLabelLight, themeLabelDark}, nil)
+	themeSelect.SetSelected(themeLabelFromName(savedThemeName(prefs)))
+
+	enhanceCheck = widget.NewCheck("人声增强（平台降噪 + AGC）", nil)
+	enhanceCheck.SetChecked(prefs.BoolWithFallback(prefVoiceEnhance, false))
+
 	settingsError = widget.NewLabel("")
 	settingsError.Wrapping = fyne.TextWrapWord
 	estimateLabel = widget.NewLabel("")
@@ -165,25 +208,39 @@ func buildSettingsContent() fyne.CanvasObject {
 	dirLabel = widget.NewLabel("输出目录: -")
 	dirLabel.Wrapping = fyne.TextWrapWord
 	filesLabel = widget.NewLabel("已完成分段: 0")
+	permissionLabel = widget.NewLabel("录音权限: -")
+	permissionLabel.Wrapping = fyne.TextWrapWord
 
 	minutesEntry.OnChanged = func(string) { onSettingsChanged() }
 	sampleRateSelect.OnChanged = func(string) { onSampleRateChanged() }
 	bitrateSelect.OnChanged = func(string) { onSettingsChanged() }
+	themeSelect.OnChanged = func(string) { onThemeChanged() }
+	enhanceCheck.OnChanged = func(bool) { onSettingsChanged() }
 
 	hint := widget.NewLabel("文件按 YYYY/MM/DD/ 存储；最终命名为 YYYYMMDD_HHMMSS_mmm_<秒>s_<采样率>Hz_<码率>kbps.mp3。录音中先写入不含时长的名字，停止或切段后重命名。")
 	hint.Wrapping = fyne.TextWrapWord
+	enhanceHint := widget.NewLabel("开启后使用 VOICE_RECOGNITION 音源并尝试启用系统降噪/AGC；关闭为原始 MIC。")
+	enhanceHint.Wrapping = fyne.TextWrapWord
 
 	form := container.NewVBox(
 		widget.NewLabelWithStyle("设置", fyne.TextAlignCenter, fyne.TextStyle{Bold: true}),
+		widget.NewLabel("主题"),
+		themeSelect,
 		widget.NewLabel("分段时长(分钟)"),
 		minutesEntry,
 		widget.NewLabel("采样率(Hz)"),
 		sampleRateSelect,
 		widget.NewLabel("码率(kbps)"),
 		bitrateSelect,
+		widget.NewButton(fmt.Sprintf("语音推荐 (%d Hz / %d kbps)", defaultSampleRate, defaultBitrate), applyVoicePreset),
+		enhanceCheck,
+		enhanceHint,
 		estimateLabel,
 		namePreview,
 		settingsError,
+		widget.NewSeparator(),
+		permissionLabel,
+		widget.NewButton("打开系统权限设置", platformOpenAppSettings),
 		widget.NewSeparator(),
 		dirLabel,
 		filesLabel,
@@ -197,6 +254,7 @@ func buildSettingsContent() fyne.CanvasObject {
 type tappableRect struct {
 	widget.BaseWidget
 	fill  color.Color
+	rect  *canvas.Rectangle
 	onTap func()
 }
 
@@ -212,8 +270,17 @@ func (t *tappableRect) Tapped(*fyne.PointEvent) {
 	}
 }
 
+func (t *tappableRect) setFill(fill color.Color) {
+	t.fill = fill
+	if t.rect != nil {
+		t.rect.FillColor = fill
+		t.rect.Refresh()
+	}
+}
+
 func (t *tappableRect) CreateRenderer() fyne.WidgetRenderer {
-	return widget.NewSimpleRenderer(canvas.NewRectangle(t.fill))
+	t.rect = canvas.NewRectangle(t.fill)
+	return widget.NewSimpleRenderer(t.rect)
 }
 
 type sideDrawerLayout struct {
@@ -245,10 +312,17 @@ func (l *sideDrawerLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 func buildDrawer(settingsContent fyne.CanvasObject) *fyne.Container {
 	scrim := newTappableRect(color.NRGBA{R: 0, G: 0, B: 0, A: 120}, func() { closeSettings() })
 	background := newTappableRect(theme.Color(theme.ColorNameBackground), nil)
+	drawerBackground = background
 	panel := container.NewStack(background, settingsContent)
 	overlay := container.New(&sideDrawerLayout{progress: &drawerProgress}, scrim, panel)
 	overlay.Hide()
 	return overlay
+}
+
+func updateDrawerTheme() {
+	if drawerBackground != nil {
+		drawerBackground.setFill(theme.Color(theme.ColorNameBackground))
+	}
 }
 
 func openSettings() {
@@ -263,6 +337,7 @@ func openSettings() {
 	drawerOverlay.Show()
 	drawerOverlay.Layout.Layout(drawerOverlay.Objects, drawerOverlay.Size())
 	drawerOverlay.Refresh()
+	updatePermissionLabel()
 	animateDrawer(1)
 }
 
@@ -306,9 +381,13 @@ func setSettingsEnabled(enabled bool) {
 		minutesEntry.Enable()
 		sampleRateSelect.Enable()
 		bitrateSelect.Enable()
+		themeSelect.Enable()
+		enhanceCheck.Enable()
 	} else {
 		minutesEntry.Disable()
 		sampleRateSelect.Disable()
 		bitrateSelect.Disable()
+		themeSelect.Disable()
+		enhanceCheck.Disable()
 	}
 }

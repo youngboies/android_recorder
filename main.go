@@ -2,10 +2,12 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -22,6 +24,8 @@ const (
 	prefSegmentMinutes    = "segment_minutes"
 	prefSampleRate        = "sample_rate"
 	prefBitrate           = "bitrate"
+	prefTheme             = "theme"
+	prefVoiceEnhance      = "voice_enhance"
 	maxSegmentMinutes     = 1440
 )
 
@@ -46,9 +50,12 @@ var (
 	sessionMinutes = defaultSegmentMinutes
 	sessionRate    = defaultSampleRate
 	sessionBitrate = defaultBitrate
+	sessionEnhance bool
 	outputDir      string
 	lastError      string
 )
+
+var appForeground atomic.Bool
 
 var (
 	statusLabel  *widget.Label
@@ -115,6 +122,10 @@ func runOnUI(fn func()) {
 // refresh pushes the current state into the Fyne widgets. It is safe to call
 // from any goroutine because the actual widget updates happen via fyne.Do.
 func refresh() {
+	if !appForeground.Load() {
+		return
+	}
+
 	mu.Lock()
 	ph := currentPhase
 	cur := currentFile
@@ -123,6 +134,7 @@ func refresh() {
 	mins := sessionMinutes
 	rate := sessionRate
 	bitrate := sessionBitrate
+	enhance := sessionEnhance
 	dir := outputDir
 	errText := lastError
 	mu.Unlock()
@@ -146,8 +158,12 @@ func refresh() {
 		case phaseStarting:
 			statusLabel.SetText("正在启动…")
 		case phaseRecording:
-			statusLabel.SetText("录音中（" + strconv.Itoa(rate) + " Hz / " +
-				strconv.Itoa(bitrate) + " kbps，每 " + strconv.Itoa(mins) + " 分钟分段）")
+			status := "录音中（" + strconv.Itoa(rate) + " Hz / " +
+				strconv.Itoa(bitrate) + " kbps，每 " + strconv.Itoa(mins) + " 分钟分段"
+			if enhance {
+				status += "，人声增强"
+			}
+			statusLabel.SetText(status + "）")
 			elapsedLabel.SetText("已录制: " + formatDuration(elapsed))
 		case phaseStopping:
 			statusLabel.SetText("正在停止…")
@@ -209,7 +225,7 @@ func onStartStop() {
 		refresh()
 
 	case phaseIdle:
-		mins, rate, bitrate, err := validateSettings()
+		mins, rate, bitrate, enhance, err := validateSettings()
 		if err != nil {
 			if settingsError != nil {
 				settingsError.SetText(err.Error())
@@ -240,10 +256,10 @@ func onStartStop() {
 			mu.Unlock()
 			refresh()
 			platformRequestPermissions()
-			go waitForPermission(mins, rate, bitrate)
+			go waitForPermission(mins, rate, bitrate, enhance)
 			return
 		}
-		startSession(mins, rate, bitrate)
+		startSession(mins, rate, bitrate, enhance)
 
 	case phaseWaitingPermission:
 		// Cancel waiting for the permission dialog. The poller sees the phase
@@ -260,7 +276,7 @@ func onStartStop() {
 	}
 }
 
-func waitForPermission(mins int, rate int, bitrate int) {
+func waitForPermission(mins int, rate int, bitrate int, enhance bool) {
 	deadline := time.Now().Add(120 * time.Second)
 	for time.Now().Before(deadline) {
 		time.Sleep(300 * time.Millisecond)
@@ -283,7 +299,7 @@ func waitForPermission(mins int, rate int, bitrate int) {
 			}
 			currentPhase = phaseIdle
 			mu.Unlock()
-			startSession(mins, rate, bitrate)
+			startSession(mins, rate, bitrate, enhance)
 			return
 		}
 	}
@@ -297,7 +313,7 @@ func waitForPermission(mins int, rate int, bitrate int) {
 	refresh()
 }
 
-func startSession(mins int, rate int, bitrate int) {
+func startSession(mins int, rate int, bitrate int, enhance bool) {
 	mu.Lock()
 	if currentPhase != phaseIdle {
 		mu.Unlock()
@@ -308,6 +324,7 @@ func startSession(mins int, rate int, bitrate int) {
 	sessionMinutes = mins
 	sessionRate = rate
 	sessionBitrate = bitrate
+	sessionEnhance = enhance
 	currentFile = ""
 	completedFiles = nil
 	startedAt = time.Time{}
@@ -316,7 +333,7 @@ func startSession(mins int, rate int, bitrate int) {
 	refresh()
 
 	go func() {
-		err := recordSession(mins, rate, bitrate,
+		err := recordSession(mins, rate, bitrate, enhance,
 			func(path string) {
 				first := false
 				mu.Lock()
@@ -369,6 +386,62 @@ func startSession(mins int, rate int, bitrate int) {
 	}()
 }
 
+func latestDirPath() string {
+	mu.Lock()
+	cur := currentFile
+	completed := completedFiles
+	out := outputDir
+	mu.Unlock()
+
+	if cur != "" {
+		return filepath.Dir(cur)
+	}
+	if len(completed) > 0 {
+		return filepath.Dir(completed[len(completed)-1])
+	}
+	if out == "" {
+		dir, err := platformMusicDir()
+		if err != nil {
+			return ""
+		}
+		out = dir
+		mu.Lock()
+		outputDir = dir
+		mu.Unlock()
+	}
+
+	var (
+		newestPath string
+		newestMod  time.Time
+	)
+	_ = filepath.Walk(out, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info == nil || info.IsDir() {
+			return nil
+		}
+		if !strings.EqualFold(filepath.Ext(path), ".mp3") {
+			return nil
+		}
+		if info.ModTime().After(newestMod) {
+			newestMod = info.ModTime()
+			newestPath = path
+		}
+		return nil
+	})
+	if newestPath != "" {
+		return filepath.Dir(newestPath)
+	}
+	return out
+}
+
+func openLatestDir() {
+	go func() {
+		dir := latestDirPath()
+		if dir != "" {
+			platformOpenDirectory(dir)
+		}
+	}()
+}
+
 func buildHomeContent() fyne.CanvasObject {
 	statusLabel = widget.NewLabel("空闲")
 	statusLabel.Wrapping = fyne.TextWrapWord
@@ -376,6 +449,7 @@ func buildHomeContent() fyne.CanvasObject {
 	fileLabel = widget.NewLabel("当前文件: -")
 	fileLabel.Wrapping = fyne.TextWrapWord
 	startButton = widget.NewButton("开始录音", onStartStop)
+	openDirButton := widget.NewButtonWithIcon("打开最近目录", theme.FolderOpenIcon(), openLatestDir)
 
 	settingsButton := widget.NewButtonWithIcon("", theme.SettingsIcon(), openSettings)
 	topRow := container.NewHBox(
@@ -390,11 +464,13 @@ func buildHomeContent() fyne.CanvasObject {
 		elapsedLabel,
 		container.NewCenter(startButton),
 		fileLabel,
+		container.NewCenter(openDirButton),
 	))
 }
 
 func main() {
 	a := app.New()
+	applyTheme(savedThemeName(a.Preferences()))
 	w := a.NewWindow(appTitle)
 	mainWindow = w
 
@@ -403,6 +479,17 @@ func main() {
 	drawerOverlay = buildDrawer(settingsContent)
 
 	w.SetContent(container.NewStack(home, drawerOverlay))
+
+	appForeground.Store(true)
+	a.Lifecycle().SetOnExitedForeground(func() {
+		appForeground.Store(false)
+	})
+	a.Lifecycle().SetOnEnteredForeground(func() {
+		appForeground.Store(true)
+		refresh()
+		updatePermissionLabel()
+	})
+
 	w.Resize(fyne.NewSize(360, 560))
 	w.ShowAndRun()
 }

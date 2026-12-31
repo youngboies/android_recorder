@@ -15,6 +15,10 @@ func platformRequestPermissions() {}
 
 func platformRequestNotificationPermission() {}
 
+func platformOpenAppSettings() {}
+
+func platformOpenDirectory(path string) {}
+
 func platformMusicDir() (string, error) { return "", errors.New("录音功能仅支持 Android") }
 
 func platformStartService(minutes int) error { return errors.New("录音功能仅支持 Android") }

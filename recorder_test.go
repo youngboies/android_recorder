@@ -34,7 +34,7 @@ func sinePCMSamples(samples int, rate int) []byte {
 }
 
 func sinePCM(frames int) []byte {
-	return sinePCMSamples(frames*frameSamples, defaultSampleRate)
+	return sinePCMSamples(frames*samplesPerFrame(defaultSampleRate), defaultSampleRate)
 }
 
 func collectMP3Files(t *testing.T, dir string) []string {
@@ -117,7 +117,8 @@ func TestSegmentRecorderRotation(t *testing.T) {
 
 	var opened, completed []string
 	// 5 MP3 frames per segment.
-	r, err := newSegmentRecorderSamples(dir, int64(frameSamples*5), defaultSampleRate, defaultBitrate,
+	frameSize := samplesPerFrame(defaultSampleRate)
+	r, err := newSegmentRecorderSamples(dir, int64(frameSize*5), defaultSampleRate, defaultBitrate,
 		func(p string) { opened = append(opened, p) },
 		func(p string) { completed = append(completed, p) },
 	)
@@ -164,7 +165,7 @@ func TestSegmentRecorderRotation(t *testing.T) {
 	}
 
 	// Decoded PCM is 16-bit; allow for channel duplication in the decoder.
-	wantSamples := totalFrames * frameSamples
+	wantSamples := totalFrames * frameSize
 	if totalDecoded < wantSamples*2 {
 		t.Fatalf("decoded %d bytes, want at least %d", totalDecoded, wantSamples*2)
 	}
@@ -255,7 +256,7 @@ func BenchmarkEncodeFrame(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer enc.Close()
-	frame := make([]int16, frameSamples)
+	frame := make([]int16, samplesPerFrame(defaultSampleRate))
 	for i := range frame {
 		frame[i] = int16(12000 * math.Sin(2*math.Pi*440*float64(i)/float64(defaultSampleRate)))
 	}

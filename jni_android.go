@@ -117,7 +117,7 @@ static char* call_string_noarg(uintptr_t envp, uintptr_t ctxp, const char* name)
     return result;
 }
 
-static int call_bool_int_int(uintptr_t envp, uintptr_t ctxp, const char* name, int a, int b) {
+static int call_bool_int_int_bool(uintptr_t envp, uintptr_t ctxp, const char* name, int a, int b, int c) {
     JNIEnv* env = (JNIEnv*)envp;
     jobject obj = (jobject)ctxp;
     jclass cls = (*env)->GetObjectClass(env, obj);
@@ -125,14 +125,44 @@ static int call_bool_int_int(uintptr_t envp, uintptr_t ctxp, const char* name, i
         clear_exception(env);
         return -1;
     }
-    jmethodID mid = (*env)->GetMethodID(env, cls, name, "(II)Z");
+    jmethodID mid = (*env)->GetMethodID(env, cls, name, "(IIZ)Z");
     int ret = -1;
     if (mid != NULL) {
-        jboolean v = (*env)->CallBooleanMethod(env, obj, mid, (jint)a, (jint)b);
+        jboolean v = (*env)->CallBooleanMethod(env, obj, mid, (jint)a, (jint)b, (jboolean)(c != 0));
         if ((*env)->ExceptionCheck(env)) {
             clear_exception(env);
         } else {
             ret = v ? 1 : 0;
+        }
+    } else {
+        clear_exception(env);
+    }
+    (*env)->DeleteLocalRef(env, cls);
+    return ret;
+}
+
+static int call_void_string(uintptr_t envp, uintptr_t ctxp, const char* name, const char* arg) {
+    JNIEnv* env = (JNIEnv*)envp;
+    jobject obj = (jobject)ctxp;
+    jclass cls = (*env)->GetObjectClass(env, obj);
+    if (cls == NULL) {
+        clear_exception(env);
+        return -1;
+    }
+    jmethodID mid = (*env)->GetMethodID(env, cls, name, "(Ljava/lang/String;)V");
+    int ret = -1;
+    if (mid != NULL) {
+        jstring s = (*env)->NewStringUTF(env, arg);
+        if (s != NULL) {
+            (*env)->CallVoidMethod(env, obj, mid, s);
+            if ((*env)->ExceptionCheck(env)) {
+                clear_exception(env);
+            } else {
+                ret = 0;
+            }
+            (*env)->DeleteLocalRef(env, s);
+        } else {
+            clear_exception(env);
         }
     } else {
         clear_exception(env);
@@ -177,6 +207,14 @@ static int bridge_request_notification(uintptr_t envp, uintptr_t ctxp) {
     return call_void_noarg(envp, ctxp, "requestNotificationPermission");
 }
 
+static int bridge_open_app_settings(uintptr_t envp, uintptr_t ctxp) {
+    return call_void_noarg(envp, ctxp, "openAppSettings");
+}
+
+static int bridge_open_directory(uintptr_t envp, uintptr_t ctxp, const char* path) {
+    return call_void_string(envp, ctxp, "openDirectory", path);
+}
+
 static char* bridge_music_dir(uintptr_t envp, uintptr_t ctxp) {
     return call_string_noarg(envp, ctxp, "getMusicDirPath");
 }
@@ -189,8 +227,8 @@ static int bridge_stop_service(uintptr_t envp, uintptr_t ctxp) {
     return call_void_noarg(envp, ctxp, "stopRecorderService");
 }
 
-static int bridge_audio_open(uintptr_t envp, uintptr_t ctxp, int sampleRate, int channels) {
-    return call_bool_int_int(envp, ctxp, "audioOpen", sampleRate, channels);
+static int bridge_audio_open(uintptr_t envp, uintptr_t ctxp, int sampleRate, int channels, int enhance) {
+    return call_bool_int_int_bool(envp, ctxp, "audioOpen", sampleRate, channels, enhance);
 }
 
 static int bridge_audio_read(uintptr_t envp, uintptr_t ctxp, uintptr_t arrp) {
@@ -262,6 +300,16 @@ func jniRequestNotificationPermission(env, ctx uintptr) {
 	C.bridge_request_notification(C.uintptr_t(env), C.uintptr_t(ctx))
 }
 
+func jniOpenAppSettings(env, ctx uintptr) {
+	C.bridge_open_app_settings(C.uintptr_t(env), C.uintptr_t(ctx))
+}
+
+func jniOpenDirectory(env, ctx uintptr, path string) {
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+	C.bridge_open_directory(C.uintptr_t(env), C.uintptr_t(ctx), cpath)
+}
+
 func jniMusicDir(env, ctx uintptr) (string, error) {
 	cstr := C.bridge_music_dir(C.uintptr_t(env), C.uintptr_t(ctx))
 	if cstr == nil {
@@ -295,18 +343,23 @@ func jniRecordLoop(env, ctx uintptr, rec *segmentRecorder, onProgress func(time.
 	}
 	defer C.bridge_delete_global_ref(C.uintptr_t(env), pinnedCtx)
 
-	if C.bridge_audio_open(C.uintptr_t(env), C.uintptr_t(pinnedCtx), C.int(rec.sampleRate), C.int(captureChannels)) != 1 {
+	cEnhance := 0
+	if rec.voiceEnhance {
+		cEnhance = 1
+	}
+	if C.bridge_audio_open(C.uintptr_t(env), C.uintptr_t(pinnedCtx), C.int(rec.sampleRate), C.int(captureChannels), C.int(cEnhance)) != 1 {
 		return errors.New("无法打开麦克风（请确认录音权限，且麦克风未被占用）")
 	}
 	defer C.bridge_audio_close(C.uintptr_t(env), C.uintptr_t(pinnedCtx))
 
-	jbuf := C.bridge_new_byte_array(C.uintptr_t(env), C.int(audioReadSize))
+	readSize := audioReadSizeFor(rec.sampleRate)
+	jbuf := C.bridge_new_byte_array(C.uintptr_t(env), C.int(readSize))
 	if jbuf == 0 {
 		return errors.New("创建音频缓冲区失败")
 	}
 	defer C.bridge_delete_byte_array(C.uintptr_t(env), jbuf)
 
-	buf := make([]byte, audioReadSize)
+	buf := make([]byte, readSize)
 	start := time.Now()
 	last := start
 	for {
@@ -320,8 +373,8 @@ func jniRecordLoop(env, ctx uintptr, rec *segmentRecorder, onProgress func(time.
 		if n == 0 {
 			continue
 		}
-		if n > audioReadSize {
-			n = audioReadSize
+		if n > readSize {
+			n = readSize
 		}
 		C.bridge_copy_bytes(C.uintptr_t(env), jbuf, unsafe.Pointer(&buf[0]), C.int(n))
 		if err := rec.Write(buf[:n]); err != nil {
